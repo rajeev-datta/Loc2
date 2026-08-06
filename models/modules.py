@@ -4,7 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.hub import load_state_dict_from_url
 
-from DINO_modules.dinov2 import vit_large
+from DINO_modules.dinov2 import vit_base, vit_large, vit_small
 from att_layers.transformer import Transformer_self_att
 from models.utils import desc_l2norm
 
@@ -19,18 +19,44 @@ def _require_multiscale_deformable_attention():
             "mmcv is required to use the deformable-attention model blocks in models.modules."
         )
 
+_DINOV2_BACKBONES = {
+    "small": {
+        "constructor": vit_small,
+        "channels": 384,
+        "weights_url": "https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth",
+    },
+    "base": {
+        "constructor": vit_base,
+        "channels": 768,
+        "weights_url": "https://dl.fbaipublicfiles.com/dinov2/dinov2_vitb14/dinov2_vitb14_pretrain.pth",
+    },
+    "large": {
+        "constructor": vit_large,
+        "channels": 1024,
+        "weights_url": "https://dl.fbaipublicfiles.com/dinov2/dinov2_vitl14/dinov2_vitl14_pretrain.pth",
+    },
+}
+
+
 class DinoExtractor(nn.Module):
 
-    def __init__(self, dinov2_weights=None):
+    def __init__(self, backbone="large", dinov2_weights=None):
         super().__init__()
 
-        self.dino_channels = 1024
+        if backbone not in _DINOV2_BACKBONES:
+            raise ValueError(
+                f"Unsupported DINOv2 backbone {backbone!r}; "
+                f"expected one of {tuple(_DINOV2_BACKBONES)}."
+            )
+        backbone_config = _DINOV2_BACKBONES[backbone]
+        self.backbone = backbone
+        self.dino_channels = backbone_config["channels"]
         self.dino_downfactor = 14
         self.amp_dtype = torch.float16
 
         if dinov2_weights is None:
             dinov2_weights = load_state_dict_from_url(
-                "https://dl.fbaipublicfiles.com/dinov2/dinov2_vitl14/dinov2_vitl14_pretrain.pth",
+                backbone_config["weights_url"],
                 map_location="cpu"
             )
 
@@ -42,11 +68,11 @@ class DinoExtractor(nn.Module):
             block_chunks=0,
         )
 
-        self.dinov2_vitl14 = vit_large(**vit_kwargs)
-        self.dinov2_vitl14.load_state_dict(dinov2_weights)
-        self.dinov2_vitl14.requires_grad_(False)
-        self.dinov2_vitl14.eval()
-        self.dinov2_vitl14.to(self.amp_dtype)
+        self.dinov2 = backbone_config["constructor"](**vit_kwargs)
+        self.dinov2.load_state_dict(dinov2_weights)
+        self.dinov2.requires_grad_(False)
+        self.dinov2.eval()
+        self.dinov2.to(self.amp_dtype)
 
     def forward(self, x):
         B, _, H, W = x.shape
@@ -55,7 +81,7 @@ class DinoExtractor(nn.Module):
                  : self.dino_downfactor * (W // self.dino_downfactor)]
 
         with torch.no_grad():
-            features = self.dinov2_vitl14.forward_features(x.to(self.amp_dtype))
+            features = self.dinov2.forward_features(x.to(self.amp_dtype))
             features = features["x_norm_patchtokens"].permute(0, 2, 1).reshape(
                 B, self.dino_channels, H // self.dino_downfactor, W // self.dino_downfactor
             ).float()
@@ -86,7 +112,8 @@ class BasicBlock(nn.Module):
 
 class DeepResBlockDesc(nn.Module):
 
-    def __init__(self, bn, last_dim, in_channels, block_dims, add_posEnc, norm_desc, padding_mode='zeros'):
+    def __init__(self, bn, last_dim, in_channels, block_dims, add_posEnc, norm_desc,
+                 padding_mode='zeros', num_aggregation_tokens=0):
         super().__init__()
         self.norm_desc = norm_desc
 
@@ -98,13 +125,26 @@ class DeepResBlockDesc(nn.Module):
 
         self.att_layer = Transformer_self_att(d_model=128, num_layers=3, add_posEnc=add_posEnc)
         self.final_block = BasicBlock(block_dims[2], last_dim, bn=bn, padding_mode=padding_mode)
+        self.num_aggregation_tokens = num_aggregation_tokens
+        self.aggregation_tokens = (nn.Parameter(torch.zeros(1, num_aggregation_tokens, block_dims[2]))
+                                   if num_aggregation_tokens else None)
+        self.aggregation_norm = nn.LayerNorm(block_dims[2]) if num_aggregation_tokens else None
+        if self.aggregation_tokens is not None:
+            nn.init.normal_(self.aggregation_tokens, std=1e-6)
 
-    def forward(self, x):
+    def patch_tokens_for_initialization(self, x):
+        return self.resblocks(x).flatten(2).transpose(1, 2)
+
+    def forward(self, x, return_global=False):
         x = self.resblocks(x)
-        x = self.att_layer(x)
+        x, aggregation_tokens = self.att_layer(x, self.aggregation_tokens)
         x = self.final_block(x, relu=False)
-
-        return desc_l2norm(x) if self.norm_desc else x
+        dense = desc_l2norm(x) if self.norm_desc else x
+        if not return_global:
+            return dense
+        if aggregation_tokens is None:
+            raise RuntimeError('Global descriptors require aggregation tokens.')
+        return dense, F.normalize(self.aggregation_norm(aggregation_tokens).flatten(1), dim=-1)
 
 class DeepResBlockDet(nn.Module):
 
@@ -134,7 +174,7 @@ class DeepResBlockDet(nn.Module):
 
     def forward(self, x):
         x = self.resblocks(x)
-        x = self.att_layer(x)
+        x = self.att_layer(x)[0]
         x = self.final_block(x)
 
         scores = self.score(x)
@@ -172,7 +212,7 @@ class DeepResBlockDet_with_mask(nn.Module):
     def forward(self, x, keep_index):
 
         x = self.resblocks(x)
-        x = self.att_layer(x)
+        x = self.att_layer(x)[0]
         x = self.final_block(x)
 
         scores = self.score(x)

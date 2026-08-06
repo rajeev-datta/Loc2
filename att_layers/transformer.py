@@ -72,7 +72,7 @@ class Transformer_self_att(nn.Module):
                 nn.init.xavier_uniform_(p)
 
 
-    def forward(self, feats):
+    def forward(self, feats, aggregation_tokens=None):
         """
             Runs the common self and cross-attention module.
             Args:
@@ -93,15 +93,22 @@ class Transformer_self_att(nn.Module):
             feats = self.posEnc(feats)
 
 
+        # Positional information describes image patches only. Aggregation
+        # tokens are content slots, not locations in the image.
         feats = rearrange(feats, 'n c h w -> n (h w) c')
+        aggregation_count = 0
+        if aggregation_tokens is not None:
+            aggregation_tokens = aggregation_tokens.expand(b, -1, -1)
+            aggregation_count = aggregation_tokens.shape[1]
+            feats = torch.cat((aggregation_tokens, feats), dim=1)
 
-        # Apply linear self attention to feats
         for layer, name in zip(self.layers, self.layer_names):
             feats = layer(feats, feats)
 
+        if aggregation_count:
+            aggregation_tokens, feats = feats[:, :aggregation_count], feats[:, aggregation_count:]
         feats = feats.transpose(2, 1).reshape((b, c, h, w))
-
-        return feats
+        return feats, aggregation_tokens
 
 class Transformer_att(nn.Module):
     """This class implement self attention transformer module.

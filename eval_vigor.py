@@ -9,6 +9,7 @@ import random
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
 
 import numpy as np
 import torch
@@ -34,31 +35,32 @@ CITY_METERS_PER_PIXEL = {
 NUM_WORKERS = 4
 PROJECT_ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = PROJECT_ROOT / "config.ini"
+if str(PROJECT_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT.parent))
+from xcvgl.sample_selection import load_sample_selection, panorama_key
 RESULTS_ROOT = PROJECT_ROOT / "results"
 
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--area", type=str, default="samearea", help="samearea or crossarea")
-    parser.add_argument("-b", "--batch_size", type=int, default=80, help="batch size")
-    parser.add_argument(
-        "--random_orientation",
-        type=float,
-        default=0.0,
-        help="random orientation range from -x degrees to x degrees",
-    )
-    parser.add_argument("--model_path", type=str, default=None)
-    parser.add_argument("--results_dir", type=str, default=None)
-    parser.add_argument("--max_depth", type=float, default=35.0)
-
-    parser.add_argument("--ransac", choices=("True", "False"), default="False")
-    parser.add_argument("--th_soft_inlier", type=float, default=5)
-    parser.add_argument("--th_inlier", type=float, default=2.5)
-    parser.add_argument("--num_samples_matches_ransac", type=int, default=8192)
-    parser.add_argument("--num_corr_2d_2d", type=int, default=3)
-    parser.add_argument("--it_matches", type=int, default=20)
-    parser.add_argument("--it_RANSAC_procrustes", type=int, default=100)
-    parser.add_argument("--num_ref_steps", type=int, default=4)
+    parser.add_argument('--area', type=str, default='samearea', help='samearea or crossarea')
+    parser.add_argument('-b', '--batch_size', type=int, default=80, help='batch size')
+    parser.add_argument('--random_orientation', type=float, default=0.0,
+                        help='random orientation range from -x degrees to x degrees')
+    parser.add_argument('--sample-selection', default=None,
+                        help=('Optional shared sample_selection.json (or manifest.jsonl). Only its '
+                              'cross_area_eval panoramas are used by this evaluator.'))
+    parser.add_argument('--model_path', type=str, default=None)
+    parser.add_argument('--results_dir', type=str, default=None)
+    parser.add_argument('--max_depth', type=float, default=35.0)
+    parser.add_argument('--ransac', choices=('True', 'False'), default='False')
+    parser.add_argument('--th_soft_inlier', type=float, default=5)
+    parser.add_argument('--th_inlier', type=float, default=2.5)
+    parser.add_argument('--num_samples_matches_ransac', type=int, default=8192)
+    parser.add_argument('--num_corr_2d_2d', type=int, default=3)
+    parser.add_argument('--it_matches', type=int, default=20)
+    parser.add_argument('--it_RANSAC_procrustes', type=int, default=100)
+    parser.add_argument('--num_ref_steps', type=int, default=4)
     return parser.parse_args()
 
 
@@ -87,6 +89,24 @@ def safe_collate(batch):
     return default_collate(batch)
 
 
+
+def filter_eval_queries(dataset, allowed):
+    """Restrict this evaluator's query samples using shared panorama keys."""
+    indices = [index for index, path in enumerate(dataset.grd_list) if panorama_key(path) in allowed]
+    matched = {panorama_key(dataset.grd_list[index]) for index in indices}
+    missing = allowed - matched
+    if missing:
+        raise ValueError(
+            f'Selection contains {len(missing)} eval panoramas absent from the dataset; '
+            f'first entries: {sorted(missing)[:3]}'
+        )
+    if not indices:
+        raise ValueError('Sample selection left the evaluation dataset empty')
+    dataset.grd_list = [dataset.grd_list[index] for index in indices]
+    dataset.label = dataset.label[indices]
+    dataset.delta = dataset.delta[indices]
+    dataset.data_size = len(indices)
+    return dataset.data_size
 def build_eval_dataset(dataset_root, area, random_orientation):
     return VIGORDataset(
         root=dataset_root,
@@ -159,14 +179,13 @@ def build_pose_solver(args, metric_coord_sat, bev_coord_grd):
 
 def summarize_metrics(translation_errors, yaw_errors):
     if not translation_errors:
-        raise RuntimeError("Evaluation produced no valid samples.")
-
+        raise RuntimeError('Evaluation produced no valid samples.')
     metrics = {
-        "num_samples": len(translation_errors),
-        "translation_mean_m": float(np.mean(translation_errors)),
-        "translation_median_m": float(np.median(translation_errors)),
-        "yaw_mean_deg": float(np.mean(yaw_errors)),
-        "yaw_median_deg": float(np.median(yaw_errors)),
+        'num_samples': len(translation_errors),
+        'translation_mean_m': float(np.mean(translation_errors)),
+        'translation_median_m': float(np.median(translation_errors)),
+        'yaw_mean_deg': float(np.mean(yaw_errors)),
+        'yaw_median_deg': float(np.median(yaw_errors)),
     }
     print(f"Mean Translation Error: {metrics['translation_mean_m']:.3f} m")
     print(f"Median Translation Error: {metrics['translation_median_m']:.3f} m")
@@ -176,9 +195,9 @@ def summarize_metrics(translation_errors, yaw_errors):
 
 
 def save_results(results_path, payload):
-    with open(results_path, "w", encoding="utf-8") as handle:
+    with open(results_path, 'w', encoding='utf-8') as handle:
         json.dump(payload, handle, indent=2)
-        handle.write("\n")
+        handle.write('\n')
 
 
 def main():
@@ -210,7 +229,14 @@ def main():
     model_path = resolve_model_path(args)
     print(f"Loading checkpoint: {model_path}")
     print(f"Evaluating {args.area} on test")
-
+    selection = load_sample_selection(args.sample_selection) if args.sample_selection else None
+    if selection is not None:
+        if args.area != 'crossarea':
+            raise ValueError('Sample selections currently describe the cross-area split only')
+        allowed_eval = selection.get('cross_area_eval')
+        if not allowed_eval:
+            raise ValueError('Selection artifact has no cross_area_eval records')
+        print(f'Filtered evaluation queries to {filter_eval_queries(test_dataset, allowed_eval)} selected panoramas')
     torch.cuda.empty_cache()
     shared_feature_extractor = DinoExtractor().to(device)
     matcher_model = VigorCrossViewMatcher(device, sat_bev_res=sat_bev_res, embed_dim=1024)

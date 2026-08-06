@@ -43,12 +43,13 @@ transform_sat = transforms.Compose([
 class VIGORDataset(Dataset):
     def __init__(
         self,
-        root='/home/ziminxia/Work/datasets/VIGOR',
-        label_root='splits_new',
+        root='/home/rd635/xCVGL/data/VIGOR',
+        label_root='splits',
         split='samearea',
         train=True,
         random_orientation=0,
         transform=None,
+        augmentation_transform=None,
     ):
         self.root = root
         self.label_root = label_root
@@ -57,6 +58,12 @@ class VIGORDataset(Dataset):
         self.random_orientation = random_orientation
         self.grdimage_transform, self.satimage_transform = (
             transform if transform is not None else (transform_grd, transform_sat)
+        )
+        # These views are intentionally separate from the views used for the
+        # geometry losses. They can carry image-only augmentation without
+        # invalidating depth, location, or yaw targets.
+        self.grd_augmentation_transform, self.sat_augmentation_transform = (
+            augmentation_transform if augmentation_transform is not None else (None, None)
         )
 
         self.city_list = self._get_city_list()
@@ -141,9 +148,28 @@ class VIGORDataset(Dataset):
             grd_rolled = torch.roll(grd, int(round(rotation * grd.size(2))), dims=2)
             depth_rolled = torch.roll(depth, int(round(rotation * depth.size(2))), dims=2)
 
+            # Apply the loss-view orientation while the panorama is still full
+            # width. LimitedFoV then performs its own cyclic shift and crop;
+            # rolling after that crop would incorrectly wrap partial content.
+            grd_augmented = depth_augmented = aug_phi_start = aug_phi_span = aug_heading_degrees = None
+            if self.grd_augmentation_transform is not None:
+                raw_grd = np.asarray(self._load_image(self.grd_list[idx]))
+                raw_grd = np.roll(raw_grd, int(round(rotation * raw_grd.shape[1])), axis=1)
+                grd_augmented = self.grd_augmentation_transform(image=raw_grd)["image"]
+                limited_fov = getattr(self.grd_augmentation_transform, "limited_fov", None)
+                if limited_fov is None:
+                    raise RuntimeError("Ground augmentation must expose its LimitedFoV geometry")
+                crop_start = int(limited_fov.last_crop_start)
+                fov_width = int(limited_fov.last_fov_width)
+                # Mirror the full-width shift and contiguous crop exactly on depth.
+                depth_augmented = torch.roll(depth_rolled, -crop_start, dims=2)[:, :, :fov_width]
+                aug_phi_start = torch.tensor(2 * np.pi * crop_start / depth_rolled.size(2), dtype=torch.float32)
+                aug_phi_span = torch.tensor(2 * np.pi * fov_width / depth_rolled.size(2), dtype=torch.float32)
+                aug_heading_degrees = torch.tensor(limited_fov.last_heading_degrees, dtype=torch.float32)
+
             yaw = -rotation * 360 * (np.pi / 180)
 
-            sat, row_offset, col_offset, raw_height = self._load_satellite_image(idx)
+            sat, sat_augmented, row_offset, col_offset, raw_height = self._load_satellite_image(idx)
             if sat is None:
                 raise ValueError('Satellite image is None')
 
@@ -156,7 +182,10 @@ class VIGORDataset(Dataset):
             )
 
             city, resolution = self._get_city_info(self.grd_list[idx], raw_height)
-            return grd_rolled, depth_rolled, sat, gt_loc, rotation_matrix, city, resolution
+            return (
+                grd_rolled, depth_rolled, sat, gt_loc, rotation_matrix, city, resolution,
+                grd_augmented, sat_augmented, depth_augmented, aug_phi_start, aug_phi_span, aug_heading_degrees,
+            )
 
         except Exception as e:
             print(f"[Warning] Skipping sample {idx} due to error: {e}")
@@ -197,16 +226,19 @@ class VIGORDataset(Dataset):
         try:
             pos_index = 0
             row_offset, col_offset = self.delta[idx, pos_index]
-            sat = self._load_image(self.sat_list[self.label[idx][pos_index]])
-            raw_width, raw_height = sat.size
-            sat = self.satimage_transform(sat)
+            sat_raw = self._load_image(self.sat_list[self.label[idx][pos_index]])
+            raw_width, raw_height = sat_raw.size
+            sat = self.satimage_transform(sat_raw)
+            sat_augmented = None
+            if self.sat_augmentation_transform is not None:
+                sat_augmented = self.sat_augmentation_transform(image=np.asarray(sat_raw))["image"]
 
             row_offset = row_offset / raw_height * sat.size(1)
             col_offset = col_offset / raw_width * sat.size(2)
-            return sat, row_offset, col_offset, raw_height
+            return sat, sat_augmented, row_offset, col_offset, raw_height
         except Exception as e:
             print(f'[Warning] Failed to load satellite image at index {idx}: {e}')
-            return None, None, None, None
+            return None, None, None, None, None
 
     def _get_city_info(self, path, raw_height):
         for city, resolution in CITY_RESOLUTIONS.items():
